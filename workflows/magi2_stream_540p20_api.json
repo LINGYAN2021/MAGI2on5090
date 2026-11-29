@@ -1,0 +1,119 @@
+{
+  "prompt": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "magi2_preview_nvfp4_comfy.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    "2": {
+      "class_type": "MAGI2TextEncode",
+      "inputs": {
+        "text": "context: A windswept basalt ridge above a sea of clouds at sunrise. Cold high-altitude air, open sky, distant blue mountains, and warm sunlight breaking over the horizon.\ndescription: A small weathered maintenance robot named R1 carefully walks across the narrow ridge from left to right. R1 has a compact rectangular torso, four short articulated legs, exposed brass joints, scuffed off-white metal panels, and one large circular amber optical eye. Its movement is cautious, deliberate, and mechanically believable. The camera tracks sideways at the robot's height, keeping R1 large and sharply visible in the middle third of the frame while the vast sunrise landscape remains visible behind it.\naesthetics: style=cinematic naturalism, realistic materials, detailed mechanical design, natural proportions, no cartoon exaggeration; mood_atmosphere=quiet determination, solitude, hopeful dawn; color_scheme=cool slate and deep blue shadows contrasted with warm amber sunrise highlights; lighting=soft volumetric morning light, readable shadow detail, subtle rim light on the robot's metal panels; camera=35mm lens, shallow but readable depth of field, stable tracking shot, no cuts, no zoom jumps, no text, no watermark.\naudio: no speech and no narration; ambience=cold mountain wind with gentle low-frequency gusts and faint distant air movement; mechanical sounds=soft servo whirs synchronized with each articulated leg movement, small metallic foot contacts on stone, restrained and realistic; music=very soft warm ambient pad beginning near sunrise, slow and minimal, never overpowering the wind or robot sounds.\nsubjects:\n - R1 | small quadruped maintenance robot, off-white scuffed panels, brass joints, single amber optical eye | center of frame, walking left to right along the ridge | cautious but persistent, believable weight and balance.\nobjects:\n - basalt ridge | dark fractured stone, narrow uneven walking surface, small pebbles moving slightly under the robot's feet.\n - cloud sea and distant mountains | slow atmospheric movement, layered blue silhouettes, sunrise glow behind them.\ntimeline:\n - 00:00-00:02 | Wide but robot-readable view. R1 steps into the golden rim light and begins crossing. Wind and the first servo movements are audible.\n - 00:02-00:05 | Side tracking shot follows R1. Each articulated foot lands with weight. The amber eye briefly focuses on a loose stone before the robot steps over it.\n - 00:05-00:08 | R1 continues steadily as sunlight spreads across its panels. The cloud sea glows beneath the ridge. A gentle ambient pad joins the wind.\n - 00:08-00:10 | R1 reaches a flatter slab of basalt and pauses beside it, looking toward the sunrise as the tracking camera gently settles. Natural ending, no fade to black.",
+        "kind": "prompt",
+        "ckpt_root": "",
+        "text_encoder_device": "cpu",
+        "release_after_encode": true
+      }
+    },
+    "3": {
+      "class_type": "MAGI2TextEncode",
+      "inputs": {
+        "text": "",
+        "kind": "default negative prompt",
+        "ckpt_root": "",
+        "text_encoder_device": "cpu",
+        "release_after_encode": true
+      }
+    },
+    "4": {
+      "class_type": "EmptyMAGI2Latent",
+      "inputs": {
+        "width": 896,
+        "height": 512,
+        "batch_size": 1
+      }
+    },
+    "5": {
+      "class_type": "MAGI2Guider",
+      "inputs": {
+        "model": ["1", 0],
+        "positive": ["2", 0],
+        "negative": ["3", 0],
+        "video_cfg": 5.0,
+        "audio_cfg": 7.0,
+        "cfg_rescale": 0.0
+      }
+    },
+    "6": {
+      "class_type": "MAGI2Sigmas",
+      "inputs": {
+        "steps": 20,
+        "shift": 7.0
+      }
+    },
+    "7": {
+      "class_type": "MAGI2SamplerUniPC",
+      "inputs": {}
+    },
+    "8": {
+      "class_type": "RandomNoise",
+      "inputs": {
+        "noise_seed": 42
+      }
+    },
+    "9": {
+      "class_type": "SamplerCustomAdvanced",
+      "inputs": {
+        "noise": ["8", 0],
+        "guider": ["5", 0],
+        "sampler": ["7", 0],
+        "sigmas": ["6", 0],
+        "latent_image": ["4", 0]
+      }
+    },
+    "10": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "Wan2.2_VAE.pth"
+      }
+    },
+    "11": {
+      "class_type": "VAEDecodeTiled",
+      "inputs": {
+        "samples": ["9", 0],
+        "vae": ["10", 0],
+        "tile_size": 256,
+        "overlap": 32,
+        "temporal_size": 32,
+        "temporal_overlap": 8
+      }
+    },
+    "12": {
+      "class_type": "MAGI2AudioDecode",
+      "inputs": {
+        "samples": ["9", 0],
+        "ckpt_root": ""
+      }
+    },
+    "13": {
+      "class_type": "CreateVideo",
+      "inputs": {
+        "images": ["11", 0],
+        "fps": ["4", 1],
+        "audio": ["12", 0],
+        "codec": "none"
+      }
+    },
+    "14": {
+      "class_type": "SaveVideo",
+      "inputs": {
+        "video": ["13", 0],
+        "filename_prefix": "MAGI-2/540p20_structured",
+        "format": "mp4",
+        "format.codec": "auto"
+      }
+    }
+  }
+}
