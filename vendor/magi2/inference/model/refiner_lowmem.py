@@ -3,9 +3,7 @@
 """Memory-bounded refiner forward (``MAGI2_REFINER_LOWMEM=1``).
 
 The stock forward treats the whole clip as one sequence and materialises every
-intermediate at full length: at 1080p (514,080 video tokens, hidden 4096) that
-is 7.85 GiB per fp32 activation, 11.8 GiB for the fp32 qkv projection and
-41.8 GiB for the fp32 MLP up-projection, which does not fit one 96 GB card.
+intermediate at full length, which can exceed the available GPU memory.
 
 Nothing here changes the maths. The same modules and the same attention op are
 called; only the *extent* of each call changes:

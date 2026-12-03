@@ -55,7 +55,7 @@ def _resolve_dirs(ckpt_root, nvfp4_ckpt):
     ):
         raise MagiNativeError(
             f"nvfp4_ckpt {nvfp4_ckpt} is not a pre-quantised NVFP4 checkpoint (no nvfp4_manifest.json); "
-            "the FP8 experts do not fit on one 96 GB card"
+            "the FP8 experts do not fit in the available GPU memory"
         )
     return os.path.realpath(ckpt_root), os.path.realpath(nvfp4_ckpt)
 

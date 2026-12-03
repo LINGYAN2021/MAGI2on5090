@@ -60,8 +60,7 @@ SIGNATURE_KEYS = (
 LAYOUT_SUFFIX = "moe_mlp.W_gate_bscale"  # present only in the converted (device-layout) file
 EXPERT_BUFFERS = tuple(f"{n}{s}" for n in ("W_gate", "W_up", "W_down") for s in ("_bscale", "_scale"))
 
-# Inference memory beyond the weights, measured at 540p (57.9k tokens per forward):
-# 81.8 GiB peak with 67.5 GiB of weights. One layer's dequantised experts are 5.6 GiB.
+# Conservative activation allowance beyond resident weights; expert workspace is bounded separately.
 BASE_INFERENCE_BYTES = 6.5 * 2**30
 BYTES_PER_TOKEN = 150e3
 

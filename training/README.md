@@ -1,128 +1,83 @@
-# Training adapters (LoRA) for MAGI-2-preview on one 96 GB GPU
+# MAGI-2-preview LoRA 训练接口
 
-**Experimental.** The pipeline runs end to end and the numbers below are measured. One
-character LoRA, look and voice, has been trained with it so far (see "First result"); the step count,
-learning rate and data mix are first guesses, not tuned values.
+**实验性功能。** 本目录继承原始发布的训练适配器接口，本项目没有在 RTX 5090 32 GB 上验证训练器，也不引用原项目的训练性能数据。
 
-What it does: trains low-rank adapters on the non-expert weights (attention and MLP linears)
-and, optionally, native parameter groups such as the expert router, with the 114 B expert
-bank frozen in its 4-bit NVFP4 form. Video, stills and audio are all supported; a clip
-with sound trains picture and sound together.
+可训练非专家权重上的低秩适配器，包括注意力和 MLP 线性层；也可选择路由、归一化等原生参数组。114B 专家库保持冻结的 4-bit NVFP4 形式。支持视频、静帧和音频，带声音的视频可联合训练画面与声音。
 
-## Files
+## 文件
 
-| File | Purpose |
+| 文件 | 作用 |
 |---|---|
-| `train_precompute.py` | clips / stills + captions -> cached latents and text features |
-| `train.py` | the trainer |
-| `train_loss_probe.py` | forward-only check that cached samples give a sane loss |
-| `train_probe.py` | time and memory of a training step on random inputs of a given size |
-| `../tools/adapter_to_comfy_lora.py` | trained adapter -> LoRA for ComfyUI's stock loader |
-| `../vendor/magi2/inference/train/` | expert-kernel backward, LoRA, loss |
+| `train_precompute.py` | 视频/静帧与字幕 -> 缓存 latent 和文本特征 |
+| `train.py` | 训练器 |
+| `train_loss_probe.py` | 前向检查缓存样本的 loss |
+| `train_probe.py` | 测量指定输入尺寸的训练步时间与显存 |
+| `../tools/adapter_to_comfy_lora.py` | 将适配器转换为 ComfyUI LoRA |
+| `../vendor/magi2/inference/train/` | 专家内核反向、LoRA 和 loss |
 
-The scripts import the MAGI-2 code from `../vendor/magi2` (or `MAGI2_FORK_DIR`).
+脚本从 `../vendor/magi2` 或 `MAGI2_FORK_DIR` 导入 MAGI-2 代码。训练器面向完整显存环境，大于本项目验证的 32 GB。
 
-## What you need
+## 依赖与数据
 
-- One 96 GB GPU. Peak use depends on the longest sample (see the table below).
-- The NVFP4 checkpoint in its **shard** form (`preview/` on the Hugging Face repo, 67 GiB), not
-  the single ComfyUI file, plus the original release's `text_encoder/`, `vae/` and
-  `stable-audio-open-1.0/`.
-- `ffmpeg` / `ffprobe` and `scipy` for data preparation.
-- Tested inside the release's Docker image (`sandai/magi-2-preview`) with this code mounted.
-  Running in a plain Python environment has not been tested.
+- 使用 NVFP4 checkpoint 的分片形式，而不是 ComfyUI 单文件；还需要 `text_encoder/`、`vae/` 和 `stable-audio-open-1.0/`。
+- 需要 `ffmpeg`、`ffprobe` 和 `scipy` 准备数据。
+- 本项目未验证训练器在普通 Python 环境或 32 GB 显存下的运行。
 
-Environment for every command below:
+所有命令使用以下环境：
 
-```
+```text
 MAGI2_CKPT_ROOT=<release dir>   MAGI2_NVFP4_CKPT=<nvfp4 shard dir>
 MAGI2_NO_DIST=1  MAGI2_NO_MAGI_COMPILER=1  MAGI2_MOE_FP8=1  MAGI2_MOE_QUANT=nvfp4
 MAGI2_MOE_AUTOGRAD=1  MAGI2_LAYER_CHECKPOINT=1
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 ```
 
-## 1. Prepare data
+## 1. 准备数据
 
-A directory of media with a caption beside each file (`name.mp4` + `name.txt`, or
-`name.json` for MAGI-2's structured captions). Videos up to 10 s, with or without sound;
-stills (`.png/.jpg/.webp`) teach appearance only.
+媒体目录中每个文件旁边放字幕：`name.mp4` + `name.txt`，或 MAGI-2 的结构化 `name.json`。视频最长 10 秒，可带或不带声音；静帧用于学习外观。
 
-```
+```bash
 python training/train_precompute.py --data <clips dir>  --out cache/vid    --size 448x256
 python training/train_precompute.py --data <stills dir> --out cache/stills --size 896x512
 ```
 
-Text features are the slow part (15 to 40 s per caption on the CPU); `--text-device cuda`
-puts the 52 GB text encoder on the GPU.
+文本特征是数据准备中最慢的部分；`--text-device cuda` 可把文本编码器放到 GPU。
 
-## 2. Train
+## 2. 训练
 
-```
+```bash
 python training/train.py --cache cache/vid cache/stills --out runs/my_lora \
     --schedule video:2500,image:1000,video:2500 \
     --lora attn+mlp --rank 16 --lr 1e-4 --save-every 250 --last-every 50
 ```
 
-- `--schedule kind:steps,...` with kinds `video` (clips), `image` (stills), `mixed`.
-- `--lora attn | attn+mlp | all | none`, `--rank`.
-- `--native router,norms,sinks,mhc,adapters` trains those groups in place
-  (`--native-lr`, e.g. `1e-5`). The router decides which experts each token uses.
-- `--resume runs/my_lora/adapter_last.safetensors` continues, with optimizer state.
-- On a card that also drives a display: `--gpu-mem-fraction 0.86 --max-latent-frames 16`
-  caps the process and skips clips longer than 16 latent frames (5 s) so it stays under the cap.
+- `--schedule kind:steps,...` 支持 `video`、`image`、`mixed`。
+- `--lora attn | attn+mlp | all | none`，以及 `--rank`。
+- `--native router,norms,sinks,mhc,adapters` 可训练对应原生参数组，并使用 `--native-lr`。
+- `--resume runs/my_lora/adapter_last.safetensors` 可继续训练，包括优化器状态。
+- 显存不足时可使用 `--gpu-mem-fraction` 和 `--max-latent-frames` 限制占用。
 
-Measured (rank 16 on all attention and MLP linears, 50.1 M trainable parameters):
+本项目不提供训练速度、显存峰值或收敛效果的数值；这些属于未在当前 32 GB 环境验证的内容。
 
-| Sample | Forward + backward | Peak allocated |
-|---|---|---|
-| still, 896x512 | 0.55 + 2.7 s | 75.1 GiB |
-| 2.5 s clip, 448x256 | 0.72 + 4.0 s | 77.3 GiB |
-| 4.2 s clip, 448x256 | 1.01 + 5.8 s | 80.1 GiB |
-| 10 s clip, 448x256 | 2.06 + 11.5 s | 88.9 GiB |
+## 3. 使用适配器
 
-A 10 s clip at 896x512 does not fit. On a set of 21 clips (1 to 10 s) and 183 stills, a
-step averaged 5.5 s on clips and 3.2 s on stills, so 6,000 steps take about 9 hours.
+ComfyUI 中先转换，再使用原生 **LoraLoaderModelOnly** 节点：
 
-## First result
+```bash
+python tools/adapter_to_comfy_lora.py runs/my_lora/adapter_006000.safetensors my_lora.safetensors \
+    --base <magi2_preview_nvfp4_comfy.safetensors>
+```
 
-One dataset: 21 clips with sound (1 to 10 s, 448x256) and 183 stills (896x512) of one
-character, plain-text captions with a trigger word. Schedule `video:2500,image:1000,video:2500`,
-rank 16 on attention + MLP, lr 1e-4, stopped at step 5,750 (about 9 hours on one card).
+训练过原生参数组时需要 `--base`。ComfyUI 将 LoRA 合并到 BF16 权重。也可通过 `MAGI2_ADAPTER=<adapter file>` 在 MAGI-2 自己的流水线中不合并加载。
 
-- The dataset's owner judged the character learned, at step 3,000 and at step 5,750, and
-  the character's voice learned as well as the look (from the 21 clips with sound).
-- The same adapter rendered through ComfyUI's stock LoRA loader (converted, strength 1.0) and
-  un-merged through MAGI-2's pipeline: both judged working.
-- A second run that also trained the router (`--native router --native-lr 1e-5`, clips
-  limited to 5 s) gave blurry video. LoRA only is the recommended starting point.
-- Smoothed loss, start -> end: video 0.52 -> about 0.2, audio 0.98 -> about 0.5.
+## 实现说明
 
-## 3. Use the adapter
+- 推理专家内核原本只有前向；`moe_autograd.py` 为内核输入和路由概率提供手写反向。专家权重视为常量，反向时按层重新反量化。
+- 40 层使用梯度检查点，同一时间只保留一层激活。
+- 目标函数对视频和音频 latent 做共享噪声水平的 flow matching；字幕按 `--dropout` 丢弃以保留 guidance 能力。
 
-- **ComfyUI:** convert, then load with the stock **LoraLoaderModelOnly** node:
+## 限制
 
-  ```
-  python tools/adapter_to_comfy_lora.py runs/my_lora/adapter_006000.safetensors my_lora.safetensors \
-      --base <magi2_preview_nvfp4_comfy.safetensors>
-  ```
-
-  `--base` is only needed when native groups were trained (they become full differences).
-  ComfyUI merges the LoRA into bf16 weights, which rounds small deltas (see the main README).
-  A trained adapter has been run both this way and un-merged (below); both worked.
-- **MAGI-2's own pipeline:** `MAGI2_ADAPTER=<adapter file>` attaches it un-merged.
-
-## How it works, briefly
-
-- The inference expert kernel is forward-only. `moe_autograd.py` adds a hand-written backward
-  for the kernel's input and the routing probabilities (checked against autograd: 1.4e-16 on
-  the CPU in float64). Expert weights are constants; each layer's bank is dequantised again in
-  the backward pass instead of being kept.
-- Each of the 40 layers is gradient-checkpointed, so only one layer's activations are alive.
-- Objective: flow matching on video and audio latents with one shared noise level; captions
-  are dropped with probability `--dropout` so guidance keeps working.
-
-## Limits
-
-- One GPU, batch size 1.
-- The expert weights themselves do not train.
-- Training the router made results worse in the one attempt so far.
+- 单 GPU、batch size 1。
+- 专家权重本身不参与训练。
+- 本项目未验证训练器在 RTX 5090 32 GB 上的可用性。

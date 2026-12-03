@@ -229,7 +229,7 @@ def _scatter_back(
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-# Picked by benchmarking on RTX PRO 6000 Blackwell (sm_120); see scripts/local notes.
+# Default block configuration for sm_120.
 _SM120_BLOCK_CONFIG = (64, 64, 32, 2, 4)
 
 
