@@ -224,6 +224,11 @@ def _nvfp4_dequant_kernel(
     s_ptr,
     out_ptr,
     n_bytes,
+    stride_q_e,
+    stride_q_k,
+    stride_bs_e,
+    stride_bs_k,
+    stride_s_e,
     HALF_N: tl.constexpr,
     K: tl.constexpr,
     TILE: tl.constexpr,
@@ -231,15 +236,15 @@ def _nvfp4_dequant_kernel(
     # q: uint8 [E, K, N/2]; bs: e4m3 [E, K/16, N]; s: fp32 [E]; out: bf16 [E, K, N]
     offs = tl.program_id(0).to(tl.int64) * TILE + tl.arange(0, TILE)
     mask = offs < n_bytes
-    b = tl.load(q_ptr + offs, mask=mask, other=0).to(tl.int32)
-    row = offs // HALF_N  # e * K + k
+    row = offs // HALF_N
     j = offs % HALF_N
     e = row // K
-    # scale row index: e * (K/16) + k // 16  ==  row // 16  (K is a multiple of 16)
-    bs_offs = (row // 16) * (2 * HALF_N) + 2 * j
+    k = row % K
+    b = tl.load(q_ptr + e * stride_q_e + k * stride_q_k + j, mask=mask, other=0).to(tl.int32)
+    bs_offs = e * stride_bs_e + (k // 16) * stride_bs_k + 2 * j
     s_hi = tl.load(bs_ptr + bs_offs, mask=mask, other=0.0).to(tl.float32)
     s_lo = tl.load(bs_ptr + bs_offs + 1, mask=mask, other=0.0).to(tl.float32)
-    scale = tl.load(s_ptr + e, mask=mask, other=0.0)
+    scale = tl.load(s_ptr + e * stride_s_e, mask=mask, other=0.0)
     v_hi = _e2m1_decode(b >> 4) * (s_hi * scale)
     v_lo = _e2m1_decode(b & 15) * (s_lo * scale)
     tl.store(out_ptr + 2 * offs, v_hi.to(tl.bfloat16), mask=mask)
@@ -247,14 +252,19 @@ def _nvfp4_dequant_kernel(
 
 
 def nvfp4_dequant_experts(
-    codes_t: torch.Tensor, bscale_t: torch.Tensor, scale: torch.Tensor, tile: int = 1024
+    codes_t: torch.Tensor, bscale_t: torch.Tensor, scale: torch.Tensor, tile: int = 1024,
+    out: torch.Tensor | None = None, capacity: int | None = None,
 ) -> torch.Tensor:
     """Device layout (codes ``[E, K, N/2]`` uint8, block scales ``[E, K/16, N]``
     uint8 E4M3 codes, scale ``[E]`` fp32) -> bf16 ``[E, K, N]``, contiguous.
-    Equal to ``round_bf16(E2M1 * (block_scale * scale))`` computed in fp32."""
+    Equal to ``round_bf16(E2M1 * (block_scale * scale))`` computed in fp32.
+    ``out`` or ``capacity`` can provide a larger buffer whose leading dimension is capacity."""
     E, K, half = codes_t.shape
     assert K % BLOCK == 0 and bscale_t.shape == (E, K // BLOCK, 2 * half) and scale.shape == (E,)
-    out = torch.empty((E, K, 2 * half), dtype=torch.bfloat16, device=codes_t.device)
+    if out is None:
+        out = torch.empty((capacity or E, K, 2 * half), dtype=torch.bfloat16, device=codes_t.device)
+    out = out[:E]
+    n_bytes = codes_t.numel()
     n_bytes = codes_t.numel()
     if n_bytes == 0:
         return out
@@ -264,6 +274,11 @@ def nvfp4_dequant_experts(
         scale,
         out,
         n_bytes,
+        codes_t.stride(0),
+        codes_t.stride(1),
+        bscale_t.stride(0),
+        bscale_t.stride(1),
+        scale.stride(0),
         HALF_N=half,
         K=K,
         TILE=tile,

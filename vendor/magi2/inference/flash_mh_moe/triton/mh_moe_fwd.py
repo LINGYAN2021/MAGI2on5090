@@ -35,7 +35,7 @@ def _swiglu7_fwd(gate, up, out_dtype: tl.constexpr):
 def _binary_search_expert_id(
     cu_expert_tile_counts_ptr,
     tile_id,
-    NUM_EXPERTS: tl.constexpr,
+    NUM_EXPERTS,
     LOG2_NUM_EXPERTS: tl.constexpr,
 ):
     lo = 0
@@ -59,6 +59,7 @@ def _mh_moe_fwd_kernel(
     probs_ptr,
     expert_offsets_ptr,
     cu_expert_tile_counts_ptr,
+    expert_head_ids_ptr,
     stride_x_s,
     stride_x_h,
     stride_x_dh,
@@ -78,7 +79,7 @@ def _mh_moe_fwd_kernel(
     D_HEAD: tl.constexpr,
     D_EXPERT: tl.constexpr,
     NUM_HEADS: tl.constexpr,
-    NUM_EXPERTS: tl.constexpr,
+    NUM_EXPERTS,
     EXPERTS_PER_HEAD: tl.constexpr,
     LOG2_NUM_EXPERTS: tl.constexpr,
     BLOCK_T: tl.constexpr,
@@ -97,7 +98,7 @@ def _mh_moe_fwd_kernel(
         cu_expert_tile_counts_ptr, tile_id, NUM_EXPERTS, LOG2_NUM_EXPERTS
     )
     expert_id_i64 = expert_id.to(tl.int64)
-    head_id = (expert_id + expert_id_offset) // EXPERTS_PER_HEAD
+    head_id = tl.load(expert_head_ids_ptr + expert_id)
 
     tile_in_expert = tile_id - tl.load(cu_expert_tile_counts_ptr + expert_id)
     token_start = tl.load(expert_offsets_ptr + expert_id) + tile_in_expert * BLOCK_T
@@ -198,6 +199,7 @@ def _scatter_back(
     num_heads: int,
     experts_per_head: int,
     expert_id_offset: int,
+    expert_global_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Scatter prob-weighted expert outputs back to (S, H, D) deterministically."""
     H, D = ref_y.size(1), ref_y.size(2)
@@ -205,7 +207,10 @@ def _scatter_back(
     y = torch.zeros_like(ref_y).view(-1, D)  # (S*H, D)
 
     expert_seqlens = expert_offsets.diff()
-    head_id_values = (torch.arange(num_flatten_experts, device=gather_ids.device) + expert_id_offset) // experts_per_head
+    if expert_global_ids is None:
+        head_id_values = (torch.arange(num_flatten_experts, device=gather_ids.device) + expert_id_offset) // experts_per_head
+    else:
+        head_id_values = expert_global_ids // experts_per_head
     head_ids = torch.repeat_interleave(head_id_values, expert_seqlens)
 
     if num_heads == 1:
@@ -251,6 +256,7 @@ def mh_moe_fwd_func(
     W_down: torch.Tensor,
     experts_per_head: int | None = None,
     expert_id_offset: int = 0,
+    expert_global_ids: torch.Tensor | None = None,
     deterministic: bool = False,
 ) -> torch.Tensor:
     """Triton multi-head MoE forward: gather → gate/up GEMM → SwiGLU7 → down GEMM → scatter.
@@ -287,10 +293,14 @@ def mh_moe_fwd_func(
     num_flatten_experts = expert_offsets.size(0) - 1
     if experts_per_head is None:
         experts_per_head = num_flatten_experts // num_heads
-    num_flatten_experts_log2 = max(1, math.ceil(math.log2(max(num_flatten_experts, 1) + 1)))
+    num_flatten_experts_log2 = max(1, math.ceil(math.log2(max(num_heads * experts_per_head, 1) + 1)))
 
     expert_token_counts = expert_offsets.diff()
     expert_tile_counts = (expert_token_counts + BLOCK_T - 1) // BLOCK_T
+    if expert_global_ids is None:
+        head_ids = (torch.arange(num_flatten_experts, device=x.device) + expert_id_offset) // experts_per_head
+    else:
+        head_ids = expert_global_ids // experts_per_head
     cu_expert_tile_counts = torch.cat([
         torch.zeros(1, dtype=torch.int32, device=expert_offsets.device),
         torch.cumsum(expert_tile_counts, dim=0, dtype=torch.int32),
@@ -308,6 +318,7 @@ def mh_moe_fwd_func(
         probs_ptr=probs,
         expert_offsets_ptr=expert_offsets,
         cu_expert_tile_counts_ptr=cu_expert_tile_counts,
+        expert_head_ids_ptr=head_ids.to(torch.int32),
         stride_x_s=x.stride(0),
         stride_x_h=x.stride(1),
         stride_x_dh=x.stride(2),
@@ -349,6 +360,7 @@ def mh_moe_fwd_func(
             num_heads=num_heads,
             experts_per_head=experts_per_head,
             expert_id_offset=expert_id_offset,
+            expert_global_ids=expert_global_ids,
         )
 
     return y

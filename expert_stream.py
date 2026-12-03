@@ -1,15 +1,12 @@
 import logging
+import os
+import time
 
 import torch
 
 import comfy.memory_management
 
-
-EXPERT_NAMES = tuple(
-    f"{name}{suffix}"
-    for name in ("W_gate", "W_up", "W_down")
-    for suffix in ("", "_bscale", "_scale")
-)
+from .expert_pack_format import EXPERT_NAMES
 
 
 def is_expert_key(key):
@@ -46,6 +43,8 @@ class ExpertStream:
         self.loaded_module = None
         self.loaded_bytes = 0
         self.load_count = 0
+        self.profile = []
+        self.profile_enabled = os.environ.get("MAGI2_PROFILE_EXPERTS") == "1"
 
     def _set_tensor(self, module, name, value):
         if name in module._parameters:
@@ -94,12 +93,32 @@ class ExpertStream:
         self.loaded_module = None
 
     def attach(self):
-        for module, entries in self.entries:
-            def forward(x, module=module, entries=entries):
+        for layer_index, (module, entries) in enumerate(self.entries):
+            def forward(x, module=module, entries=entries, layer_index=layer_index):
                 original = module.__class__.forward
+                if self.profile_enabled and layer_index == 0:
+                    torch.cuda.reset_peak_memory_stats(self.device)
+                started = time.perf_counter()
                 self._load(module, entries)
+                if self.profile_enabled:
+                    torch.cuda.synchronize(self.device)
+                loaded = time.perf_counter()
                 try:
-                    return original(module, x)
+                    output = original(module, x)
+                    if self.profile_enabled:
+                        torch.cuda.synchronize(self.device)
+                        finished = time.perf_counter()
+                        self.profile.append((layer_index, loaded - started, finished - loaded))
+                        if layer_index == len(self.entries) - 1:
+                            rows = self.profile[-len(self.entries):]
+                            logging.info(
+                                "[MAGI-2] expert timing: disk %.2fs, MoE forward %.2fs, peak %.2f/%.2f GiB",
+                                sum(row[1] for row in rows),
+                                sum(row[2] for row in rows),
+                                torch.cuda.max_memory_allocated(self.device) / 2**30,
+                                torch.cuda.max_memory_reserved(self.device) / 2**30,
+                            )
+                    return output
                 finally:
                     self._unload(module, entries)
 

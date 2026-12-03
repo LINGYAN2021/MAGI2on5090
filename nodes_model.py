@@ -470,6 +470,47 @@ class MAGI2AudioDecode:
         return ({"waveform": torch.stack(waves, dim=0), "sample_rate": int(vae.sample_rate)},)
 
 
+_TURBO_VAE = {"path": None, "vae": None}
+
+
+class MAGI2TurboVAEDecode:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "samples": ("LATENT", {"tooltip": "The video stream of a sampled MAGI-2 latent"}),
+                "ckpt_root": ("STRING", {"default": "", "tooltip": "Directory holding turbo_vae/. Empty = $MAGI2_CKPT_ROOT"}),
+                "output_offload": ("BOOLEAN", {"default": True, "tooltip": "Collect decoded chunks on CPU to limit GPU memory"}),
+            }
+        }
+
+    RETURN_TYPES = ("IMAGE",)
+    FUNCTION = "decode"
+    CATEGORY = "MAGI-2/model"
+
+    def decode(self, samples, ckpt_root, output_offload):
+        latent = samples["samples"]
+        if getattr(latent, "is_nested", False):
+            latent = latent.unbind()[0]
+        path = _ckpt_dir(ckpt_root, "turbo_vae")
+        prepare_fork_import()
+        from inference.model.turbo_vaed import get_turbo_vaed
+
+        if _TURBO_VAE["vae"] is None or _TURBO_VAE["path"] != path:
+            _TURBO_VAE["vae"] = get_turbo_vaed(
+                os.path.join(path, "TurboV3-Wan22-TinyShallow_7_7.json"),
+                os.path.join(path, "checkpoint.ckpt"),
+                device="cuda",
+                weight_dtype=torch.bfloat16,
+            )
+            _TURBO_VAE["path"] = path
+        with torch.inference_mode():
+            decoded = _TURBO_VAE["vae"].decode(latent.to(device="cuda", dtype=torch.bfloat16), output_offload=output_offload)
+        images = decoded.float().mul(0.5).add(0.5).clamp(0, 1)
+        images = images.permute(0, 2, 3, 4, 1).contiguous()
+        return (images.reshape(-1, *images.shape[-3:]).cpu(),)
+
+
 NODE_CLASS_MAPPINGS = {
     "EmptyMAGI2Latent": EmptyMAGI2Latent,
     "MAGI2RefinerLatent": MAGI2RefinerLatent,
@@ -479,6 +520,7 @@ NODE_CLASS_MAPPINGS = {
     "MAGI2Sigmas": MAGI2Sigmas,
     "MAGI2SamplerUniPC": MAGI2SamplerUniPC,
     "MAGI2AudioDecode": MAGI2AudioDecode,
+    "MAGI2TurboVAEDecode": MAGI2TurboVAEDecode,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
@@ -490,4 +532,5 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "MAGI2Sigmas": "MAGI-2 Sigmas",
     "MAGI2SamplerUniPC": "MAGI-2 Sampler (UniPC)",
     "MAGI2AudioDecode": "MAGI-2 Audio Decode",
+    "MAGI2TurboVAEDecode": "MAGI-2 Turbo VAE Decode",
 }

@@ -23,6 +23,7 @@ def flash_mh_moe_fwd(
     W_down: torch.Tensor,
     experts_per_head: int | None = None,
     expert_id_offset: int = 0,
+    expert_global_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Flash-MH-MoE forward: gather → gate/up GEMM → SwiGLU7 → down GEMM → scatter.
 
@@ -40,5 +41,6 @@ def flash_mh_moe_fwd(
         W_down=W_down,
         experts_per_head=experts_per_head,
         expert_id_offset=expert_id_offset,
+        expert_global_ids=expert_global_ids,
         deterministic=_is_deterministic(),
     )

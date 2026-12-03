@@ -27,7 +27,7 @@
 ```bash
 hf download colinb83/MAGI-2-preview-NVFP4 --include "comfyui/*" --local-dir magi2-dl
 # 将 magi2-dl/comfyui/diffusion_models/* 和 magi2-dl/comfyui/vae/* 移入 ComfyUI 的 models/
-hf download sand-ai/MAGI-2-preview --include "text_encoder/*" "stable-audio-open-1.0/*" --local-dir <ComfyUI>/models/magi2
+hf download sand-ai/MAGI-2-preview --include "text_encoder/*" "stable-audio-open-1.0/*" "turbo_vae/*" --local-dir <ComfyUI>/models/magi2
 ```
 
 将本仓库放入 ComfyUI 的 `custom_nodes/`，然后打开 `workflows/` 中的工作流。
@@ -48,46 +48,63 @@ hf download sand-ai/MAGI-2-preview --include "text_encoder/*" "stable-audio-open
 
 隔离依赖位于 `magi2-streaming/python-packages`。
 
-### 2.2 实现方式
+### 2.2 类 XTIER 三层缓存框架
 
-- 非专家权重约 **9.94 GiB**，常驻 GPU。
-- 每个 MoE 层的 NVFP4 编码与缩放信息约 **1.58 GiB**，只在计算该层时从 safetensors 文件读入，使用后释放。
-- 每次完整前向读取约 **56.95 GiB** 专家权重，因此需要高速 NVMe。
-- Windows 默认使用 memory-efficient attention、非 `torch.compile` eager 执行和融合 Triton SwiGLU7。
-- `MAGI2_SDPA_CHUNK` 默认为 `16384`。
-- 专家按每块 **768** 个计算（`MAGI2_MOE_EXPERT_CHUNK`），限制 BF16 反量化工作区，避免 WDDM 显存压力。
-- 分块结果与完整专家计算之间的差异处于原内核自身的运行数值波动范围内。
+**核心结果：采用类 XTIER 的三层缓存框架提高 GPU 利用率，20 步 540p 单次运行从约 32 分钟降至 23 分 25.829 秒（约 24 分钟），缩短约 27%。**
 
-### 2.3 已验证结果
+本项目借鉴 XTIER 的分层缓存思路，实现面向单张 RTX 5090 32 GB 的专家流式三级缓存，并非 XTIER 官方实现：
 
-- RTX 5090 上，真实 540p 单次前向耗时 **43.62 秒**。
-- 峰值 **22.51 GiB allocated / 28.82 GiB reserved**。
-- 256×256、2 步 `/prompt` 冒烟工作流已成功生成 10 秒 H.264/AAC 视频。
-- 540p（896×512）、20 步、结构化详细提示词工作流已成功生成 10 秒视频，耗时 **31 分 32 秒**。
-- 2 步仅用于链路验证，不代表画质设置；20 步测试用于验证结构化提示词和实际画面。
-- 实际 ComfyUI `/prompt` 工作流已验证文本编码、正负 CFG、采样、分块 VAE、音频解码和 MP4 封装。
+| 层级 | 位置 | 内容与作用 |
+|---|---|---|
+| L1 活跃工作区 | GPU | 当前层活跃专家的 NVFP4 权重；每块 768 个专家反量化为约 **1.41 GiB** BF16 工作区，避免整层 5.625 GiB 常驻 |
+| L2 热专家与预取 | 系统内存 | 每头前 **128** 个热专家约 **28.48 GiB**；两个 pinned 缓冲区共约 **3.16 GiB**，后台预读下一层冷专家 |
+| L3 冷专家 | G 盘 NVMe | 约 **56.95 GiB** 专家连续记录包；只读取当前路由未命中的冷专家，按连续区间访问 |
+
+- 实际模型为 **12 头 × 256 专家、top-k=6**；每层共 3,072 个全局专家。
+- 热专家从内存命中，冷专家由后台线程在当前层计算时预取；所有实际选中的专家仍参与计算，不通过丢弃专家提速。
+- 活跃专家数作为 Triton 运行时参数，不再触发逐层重复编译；稀疏全局 ID 保持原有 head 映射。
+- 每次完整前向边界默认清理未使用的 CUDA 缓存块（`MAGI2_EMPTY_CACHE_EXPERTS=1`），防止 reserved 持续累积。
+- 每头 128 热专家、768 分块时 reserved 约 **22.5 GiB**，后半程约 **59–63 秒/步**。
+- 首轮及缓存轮共 **72 次逐层全量对照通过**，相对误差平均 `8.47e-05`、最大 `1.62e-04`。
+- 打包工具为 `tools/pack_experts.py`，额外占用约 **56.95 GiB** 磁盘，不包含模型权重于仓库中。启用方法见[中文技术路线](docs/technical-route-zh.md)。
+
+### 2.3 最终 20 步验证结果
+
+**RTX 5090 32 GB、540p（896×512）、20 步、Wan VAE：完整请求实测 23 分 25.829 秒。**
+
+- 输出：`ComfyUI/output/MAGI-2/verified20_prefetch_00001_.mp4`，125 帧、12.5 fps、10 秒，H.264 + AAC 双声道 44.1 kHz。
+- Prompt ID：`fc8b6fce-344d-48cd-8852-69995fd40637`。
+- 使用正确路由、128 热专家、冷区预取、768 专家分块和前向边界缓存清理；后半程约 **59–63 秒/步**，reserved 稳定在约 **22.5 GiB**。
+- 与未治理显存碎片时约 **70 分钟**相比缩短约 **67%**；与未启用预取时约 **32 分钟**相比缩短约 **27%**。
+- 抽帧确认机器人结构、腿部运动、山脊、云海和日出正常，画质较错误路由版本明显恢复。
+
+此前画质回退的确定原因是路由计算被改变：expert bias 应只作用于 sigmoid 后的选择分数，最终加权仍使用未加 bias 的概率。旧 16 步及错误路由的 20 步结果不再作为有效结论。当前结果仅为**单提示词实片验证**，不宣称通用生产级画质，也不再把 20 分钟作为硬性目标。
+
+- 540p、20 步、Wan VAE 工作流为 `workflows/magi2_stream_540p20*.json`。
+- 热缓存需要显式设置 `MAGI2_EXPERT_PACK`，未设置时保留原始流式路径。
+- 2 步冒烟测试只用于链路验证，不作为画质依据。
 
 对应文件：
 
 | 用途 | UI 工作流 | API 工作流 |
 |---|---|---|
+| **20 步、540p、Wan VAE** | `workflows/magi2_stream_540p20.json` | `workflows/magi2_stream_540p20_api.json` |
 | 2 步、256×256 冒烟测试 | `workflows/magi2_stream_smoke.json` | `workflows/magi2_stream_smoke_api.json` |
-| 20 步、540p 结构化提示词 | `workflows/magi2_stream_540p20.json` | `workflows/magi2_stream_540p20_api.json` |
 
 ### 2.4 文本编码器与 VAE 内存管理
 
 - 两个文本编码节点都应启用 `release_after_encode`，因为它们的执行顺序不固定。这样可确保在去噪前释放约 52 GB 文本编码器。
-- 32 GB 显卡应使用 **时间分块 VAE 解码**。示例工作流使用 256 空间分块和 32 帧时间分块。
-- 加载音频 VAE 前应卸载 Wan VAE。
-- 32 GB 显卡建议使用 CPU 文本编码器；约 52 GB 的编码器本身无法完整放进 32 GB 显存。
+- 默认 20 步工作流使用 **Wan 全量分块 VAE**：空间 tile 256、overlap 32，时间 tile 32、overlap 8；加载音频 VAE 前应卸载 Wan VAE。
+- 可选 **MAGI-2 Turbo VAE Decode** 需要 `models/magi2/turbo_vae/` 中的 `TurboV3-Wan22-TinyShallow_7_7.json` 和 `checkpoint.ckpt`；`ckpt_root` 留空时读取 `MAGI2_CKPT_ROOT`。`output_offload=true` 将解码后的数据分块收集到 CPU，限制显存占用，但不作为当前画质基准。
+- 32 GB 显卡应使用 CPU 文本编码器；约 52 GB 的编码器本身无法完整放进 32 GB 显存。
 
 ### 2.5 当前限制
 
-- 不支持 LoRA。
+- 不支持流式路径 LoRA。
 - 不支持 1080p Refiner 的流式卸载。
 - 不支持并发前向。
-- 异步预取实测更慢，当前未启用。
-- MoE 仍会将每个专家块反量化为 BF16 后计算，并非全程原生 FP4 推理。
+- 未完成多提示词、正式画质基准或通用生产级验证。
+- MoE 仍会将专家反量化为 BF16 后计算，并非全程原生 FP4 推理。
 
 ## 3. 系统内存与文本编码器选项
 

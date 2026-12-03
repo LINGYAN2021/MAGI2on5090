@@ -92,6 +92,14 @@ def _sdpa_varlen_with_sink(
     backend = os.environ.get("MAGI2_SDPA_BACKEND")
     query_chunk = int(os.environ.get("MAGI2_SDPA_CHUNK", "0"))
     for i in range(len(bounds_q) - 1):
+        if backend == "triton":
+            out[bounds_q[i] : bounds_q[i + 1]] = flash_sink_attention(
+                q[bounds_q[i] : bounds_q[i + 1]],
+                k[bounds_k[i] : bounds_k[i + 1]],
+                v[bounds_k[i] : bounds_k[i + 1]],
+                sink,
+            )
+            continue
         q_i = q[bounds_q[i] : bounds_q[i + 1]].transpose(0, 1).unsqueeze(0)
         k_i = k[bounds_k[i] : bounds_k[i + 1]].transpose(0, 1).unsqueeze(0)
         v_i = v[bounds_k[i] : bounds_k[i + 1]].transpose(0, 1).unsqueeze(0)
@@ -142,6 +150,8 @@ from inference.flash_mh_moe.nvfp4 import (
 from torch.library import triton_op, wrap_triton
 
 from inference.common.magi2_config import ModelConfig, MoEConfig
+from inference.model.triton_attention import flash_sink_attention
+from inference.model.mhc_fused import fused_mhc_norm_phi
 from inference.infra.distributed import psm
 from inference.infra.parallelism.all_to_all_primitive import (
     batch_scatter_head_gather_seqlen,
@@ -2108,7 +2118,22 @@ class MHCHandler:
         phi_fused: torch.Tensor,
     ) -> MHCTensorTuple:
         self._check_flatten_mstream_shape(x)
-        h_fused = torch.matmul(norm_fn(x).to(self.dtype), phi_fused)
+        norm_module = getattr(norm_fn, "func", None)
+        if (
+            os.environ.get("MAGI2_MHC_FUSED") == "1"
+            and isinstance(norm_module, MultiModalityRMSNorm)
+            and x.is_cuda
+            and not torch.is_grad_enabled()
+            and self.dtype == torch.float32
+        ):
+            h_fused = fused_mhc_norm_phi(
+                x,
+                norm_fn.keywords["modality_dispatcher"].modality_mapping,
+                norm_module.weight,
+                phi_fused,
+            )
+        else:
+            h_fused = torch.matmul(norm_fn(x).to(self.dtype), phi_fused)
         h_pre, h_post, h_res = torch.split(
             h_fused, [self.n, self.n, self.n * self.n], dim=-1
         )
@@ -2834,6 +2859,14 @@ class CoreMultiHeadMoE(nn.Module):
             route_norm=self.config.route_norm,
         )
         topk_probs = topk_probs * self.config.route_scale
+        stats_dir = os.environ.get("MAGI2_ROUTE_STATS_DIR")
+        if stats_dir:
+            os.makedirs(stats_dir, exist_ok=True)
+            call = getattr(self, "_route_stats_calls", 0)
+            self._route_stats_calls = call + 1
+            global_indices = topk_indices + torch.arange(num_heads, device=x_heads.device).view(-1, 1, 1) * self.num_experts
+            counts = torch.bincount(global_indices.flatten(), minlength=self.local_flatten_num_experts)
+            torch.save(counts.to(torch.int32).cpu(), os.path.join(stats_dir, f"moe{self._moe_key:02d}_call{call:02d}.pt"))
         return topk_probs, topk_indices
 
     def _flash_forward(
@@ -2842,6 +2875,9 @@ class CoreMultiHeadMoE(nn.Module):
         topk_probs: torch.Tensor,
         topk_indices: torch.Tensor,
     ) -> torch.Tensor:
+        active_ids = getattr(self, "_expert_active_ids", None)
+        if active_ids is not None:
+            return self._flash_forward_active(x_heads, topk_probs, topk_indices, active_ids)
         gather_ids, probs, expert_offsets = _mh_moe_global_sort(
             topk_probs=topk_probs,
             topk_indices=topk_indices,
@@ -2871,6 +2907,62 @@ class CoreMultiHeadMoE(nn.Module):
             W_up=self._expert_weight("W_up"),
             W_down=self._expert_weight("W_down"),
         )
+
+    def _flash_forward_active(self, x_heads, topk_probs, topk_indices, active_ids):
+        global_ids = topk_indices + torch.arange(self.num_heads, device=x_heads.device).view(-1, 1, 1) * self.num_experts
+        compact_ids = torch.searchsorted(active_ids, global_ids.flatten())
+        order = compact_ids.argsort(stable=True)
+        gather_ids = torch.arange(x_heads.size(0), device=x_heads.device).view(1, -1, 1).expand_as(topk_indices).flatten()[order].to(torch.int32)
+        probs = topk_probs.flatten()[order].float()
+        expert_offsets = torch.zeros(active_ids.numel() + 1, device=x_heads.device, dtype=torch.long)
+        expert_offsets[1:] = torch.bincount(compact_ids, minlength=active_ids.numel()).cumsum(0)
+        expert_chunk = int(os.environ.get("MAGI2_MOE_EXPERT_CHUNK", "768"))
+        if self.nvfp4_experts and expert_chunk > 0:
+            return self._flash_forward_active_chunks(
+                x_heads, gather_ids, probs, expert_offsets, active_ids, expert_chunk
+            )
+        return _mh_moe_fwd(
+            x=x_heads,
+            gather_ids=gather_ids,
+            probs=probs,
+            expert_offsets=expert_offsets,
+            W_gate=self._expert_weight("W_gate"),
+            W_up=self._expert_weight("W_up"),
+            W_down=self._expert_weight("W_down"),
+            experts_per_head=self.num_experts,
+            expert_global_ids=active_ids,
+        )
+
+    def _flash_forward_active_chunks(self, x_heads, gather_ids, probs, expert_offsets, active_ids, chunk):
+        out = torch.zeros_like(x_heads)
+        for e0 in range(0, active_ids.numel(), chunk):
+            e1 = min(e0 + chunk, active_ids.numel())
+            start, end = expert_offsets[e0].item(), expert_offsets[e1].item()
+            if start == end:
+                continue
+            weights = [
+                nvfp4_dequant_experts(
+                    getattr(self, name)[e0:e1],
+                    getattr(self, f"{name}_bscale")[e0:e1],
+                    getattr(self, f"{name}_scale")[e0:e1],
+                    capacity=chunk,
+                )
+                for name in ("W_gate", "W_up", "W_down")
+            ]
+            chunk_out = _mh_moe_fwd(
+                x=x_heads,
+                gather_ids=gather_ids[start:end],
+                probs=probs[start:end],
+                expert_offsets=expert_offsets[e0:e1 + 1] - start,
+                W_gate=weights[0],
+                W_up=weights[1],
+                W_down=weights[2],
+                experts_per_head=self.num_experts,
+                expert_global_ids=active_ids[e0:e1],
+            )
+            out.add_(chunk_out)
+            del weights, chunk_out
+        return out
 
     def _flash_forward_expert_chunks(self, x_heads, gather_ids, probs, expert_offsets, chunk):
         out = torch.zeros_like(x_heads)
@@ -2906,7 +2998,9 @@ class CoreMultiHeadMoE(nn.Module):
         weight = getattr(self, name)
         if self.nvfp4_experts:
             return nvfp4_dequant_experts(
-                weight, getattr(self, f"{name}_bscale"), getattr(self, f"{name}_scale")
+                weight, getattr(self, f"{name}_bscale"), getattr(self, f"{name}_scale"),
+                out=(getattr(self, "_expert_output", None) or {}).get(name),
+                capacity=getattr(self, "_expert_output_capacity", None),
             )
         if not self.fp8_experts:
             return weight

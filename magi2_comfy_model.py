@@ -118,7 +118,13 @@ class MAGI2ModelPatcher(comfy.model_patcher.ModelPatcher):
         denoiser = self.model.diffusion_model
         stream = getattr(denoiser, "_expert_stream", None)
         if stream is None:
-            stream = ExpertStream(denoiser, device_to)
+            pack_path = os.environ.get("MAGI2_EXPERT_PACK")
+            if pack_path:
+                from .expert_pack import PackedExpertStream
+
+                stream = PackedExpertStream(denoiser, device_to, pack_path)
+            else:
+                stream = ExpertStream(denoiser, device_to)
             stream.prepare()
             denoiser._expert_stream = stream
             denoiser.to(device_to)
